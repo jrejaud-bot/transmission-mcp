@@ -311,6 +311,44 @@ async def handle_list_tools() -> List[Tool]:
                 "properties": {},
             },
         ),
+        Tool(
+            name="get_torrent_files",
+            description="Get list of files within a torrent with their indices, sizes, progress, and priorities",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "torrent_id": {
+                        "type": "integer",
+                        "description": "Torrent ID to get files for",
+                    },
+                },
+                "required": ["torrent_id"],
+            },
+        ),
+        Tool(
+            name="set_file_priority",
+            description="Set download priority for specific files within a torrent",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "torrent_id": {
+                        "type": "integer",
+                        "description": "Torrent ID",
+                    },
+                    "file_indices": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "List of file indices to set priority for (0-based)",
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["high", "normal", "low", "none"],
+                        "description": "Priority level (none = don't download)",
+                    },
+                },
+                "required": ["torrent_id", "file_indices", "priority"],
+            },
+        ),
     ]
 
 @app.call_tool()
@@ -576,13 +614,13 @@ Download Dir: {torrent.get('downloadDir', 'N/A')}
 
         elif name == "get_session_stats":
             result = await transmission_client._make_request("session-stats")
-            
+
             if result.get("result") == "success":
                 stats = result.get("arguments", {})
-                
+
                 current = stats.get("current-stats", {})
                 cumulative = stats.get("cumulative-stats", {})
-                
+
                 stats_text = f"""Transmission Session Statistics:
 
 Current Session:
@@ -602,12 +640,95 @@ Cumulative:
 - Sessions: {cumulative.get('sessionCount', 0)}
 - Uptime: {cumulative.get('secondsActive', 0) / 3600:.1f} hours
 """
-                
+
                 return [types.TextContent(type="text", text=stats_text)]
             else:
                 return [types.TextContent(
                     type="text",
                     text=f"Failed to get session stats: {result.get('result', 'Unknown error')}"
+                )]
+
+        elif name == "get_torrent_files":
+            torrent_id = arguments["torrent_id"]
+
+            result = await transmission_client._make_request("torrent-get", {
+                "ids": [torrent_id],
+                "fields": ["id", "name", "files", "fileStats"]
+            })
+
+            if result.get("result") == "success":
+                torrents = result.get("arguments", {}).get("torrents", [])
+                if torrents:
+                    torrent = torrents[0]
+                    files = torrent.get("files", [])
+                    file_stats = torrent.get("fileStats", [])
+
+                    if not files:
+                        return [types.TextContent(
+                            type="text",
+                            text=f"No files found in torrent {torrent_id}"
+                        )]
+
+                    priority_map = {-1: "Low", 0: "Normal", 1: "High"}
+
+                    file_list = [f"Files in '{torrent.get('name', 'Unknown')}' (ID: {torrent_id}):\n"]
+                    for i, (f, stats) in enumerate(zip(files, file_stats)):
+                        size_mb = f.get("length", 0) / 1024 / 1024
+                        bytes_completed = f.get("bytesCompleted", 0)
+                        progress = (bytes_completed / f.get("length", 1)) * 100 if f.get("length", 0) > 0 else 0
+                        priority = priority_map.get(stats.get("priority", 0), "Normal")
+                        wanted = "Yes" if stats.get("wanted", True) else "No (skipped)"
+
+                        file_list.append(
+                            f"[{i}] {f.get('name', 'Unknown')}\n"
+                            f"    Size: {size_mb:.2f} MB | Progress: {progress:.1f}% | Priority: {priority} | Download: {wanted}"
+                        )
+
+                    return [types.TextContent(type="text", text="\n".join(file_list))]
+                else:
+                    return [types.TextContent(
+                        type="text",
+                        text=f"Torrent {torrent_id} not found"
+                    )]
+            else:
+                return [types.TextContent(
+                    type="text",
+                    text=f"Failed to get torrent files: {result.get('result', 'Unknown error')}"
+                )]
+
+        elif name == "set_file_priority":
+            torrent_id = arguments["torrent_id"]
+            file_indices = arguments["file_indices"]
+            priority = arguments["priority"]
+
+            args = {"ids": [torrent_id]}
+
+            if priority == "none":
+                # Mark files as unwanted (don't download)
+                args["files-unwanted"] = file_indices
+            else:
+                # Mark files as wanted and set priority
+                args["files-wanted"] = file_indices
+                priority_map = {"high": "priority-high", "normal": "priority-normal", "low": "priority-low"}
+                args[priority_map[priority]] = file_indices
+
+            result = await transmission_client._make_request("torrent-set", args)
+
+            if result.get("result") == "success":
+                if priority == "none":
+                    return [types.TextContent(
+                        type="text",
+                        text=f"Files {file_indices} in torrent {torrent_id} marked as unwanted (won't download)"
+                    )]
+                else:
+                    return [types.TextContent(
+                        type="text",
+                        text=f"Files {file_indices} in torrent {torrent_id} set to {priority} priority"
+                    )]
+            else:
+                return [types.TextContent(
+                    type="text",
+                    text=f"Failed to set file priority: {result.get('result', 'Unknown error')}"
                 )]
 
         else:
